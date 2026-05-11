@@ -1,0 +1,467 @@
+# Guia rapida de mitigacion temporal multi distro para Copy Fail y Dirty Frag en Linux
+
+Fecha de elaboracion: 2026-05-08
+Version: 2.0
+
+## 1. Objetivo
+
+Esta guia entrega un procedimiento rapido y operativo para mitigar temporalmente dos vulnerabilidades de escalada local de privilegios en el kernel Linux:
+
+- Copy Fail: CVE-2026-31431
+- Dirty Frag: CVE-2026-43284 y CVE-2026-43500
+
+El foco es reducir superficie de explotacion cuando no es posible actualizar o reiniciar inmediatamente. Estas medidas no sustituyen el parche definitivo del kernel.
+
+## 2. Recomendacion inicial: actualizar segun fabricante
+
+La correccion definitiva debe ser instalar el kernel corregido siguiendo las instrucciones oficiales de cada fabricante y reiniciar con ese kernel. En Ubuntu y Debian se debe seguir el mecanismo oficial de `apt` y repositorios de seguridad. En Red Hat Enterprise Linux, Rocky Linux, AlmaLinux y Oracle Linux se debe seguir el mecanismo oficial de `dnf` o `yum`, erratas RHSA/ELSA y, en Oracle Linux, validar si el sistema usa RHCK o UEK. Este documento, sin embargo, se centra solo en mitigacion temporal para sistemas donde el parcheo o reinicio no puede ejecutarse de inmediato.
+
+## 3. Resumen de riesgo
+
+Copy Fail y Dirty Frag son vulnerabilidades de tipo Local Privilege Escalation. No son RCE remoto directo por si solas. El atacante necesita ejecucion local previa, por ejemplo: usuario local, shell obtenida por una aplicacion vulnerable, cuenta SSH comprometida, contenedor comprometido, pod Kubernetes, runner CI/CD o workload multi-tenant. El impacto operativo es alto porque un acceso limitado podria convertirse en root del host.
+
+## 4. Decision rapida de mitigacion
+
+Usar esta matriz antes de aplicar comandos:
+
+| Escenario | Accion recomendada |
+|---|---|
+| Servidor general sin IPsec, sin AFS/RxRPC y sin dependencia conocida de AF_ALG | Aplicar mitigacion completa: `algif_aead`, `esp4`, `esp6`, `rxrpc`; opcionalmente `ipcomp4`, `ipcomp6`. |
+| Servidor con IPsec, strongSwan, Libreswan, XFRM o gateway VPN | No bloquear `esp4`/`esp6` sin ventana de cambio. Aplicar `algif_aead`, evaluar `rxrpc`, endurecer namespaces y planificar parche. |
+| Servidor con AFS/OpenAFS/RxRPC | No bloquear `rxrpc` sin validar impacto. Aplicar `algif_aead`, evaluar `esp4`/`esp6` si no hay IPsec, endurecer namespaces y planificar parche. |
+| Host con Docker, Podman, Kubernetes, LXC/LXD, Proxmox LXC o runners CI/CD | Aplicar mitigacion en el host, no dentro del contenedor. Reducir `exec`, contenedores privilegiados, capabilities y namespaces no privilegiados. |
+| Modulo compilado dentro del kernel y no como modulo cargable | El blacklist de modprobe no es suficiente. Priorizar kernel corregido, live patch oficial si existe, y restringir ejecucion local/no confiable. |
+
+## 5. Prevalidacion obligatoria
+
+Ejecutar en cada host antes de aplicar cambios:
+
+```bash
+uname -a
+cat /etc/os-release
+
+lsmod | egrep '^(algif_aead|esp4|esp6|ipcomp4|ipcomp6|rxrpc)' || echo "No hay modulos sensibles cargados"
+
+for m in algif_aead esp4 esp6 ipcomp4 ipcomp6 rxrpc; do
+  echo "==== $m ===="
+  modinfo "$m" 2>/dev/null | egrep '^(filename|description|depends|intree)' || echo "$m no disponible como modulo o podria estar compilado en kernel"
+done
+```
+
+Validar si hay IPsec/XFRM:
+
+```bash
+ip xfrm state
+ip xfrm policy
+
+systemctl status strongswan 2>/dev/null || true
+systemctl status strongswan-starter 2>/dev/null || true
+systemctl status ipsec 2>/dev/null || true
+systemctl status libreswan 2>/dev/null || true
+lsmod | egrep '^(esp4|esp6|ipcomp4|ipcomp6)' || true
+```
+
+Validar si hay AFS/RxRPC:
+
+```bash
+systemctl status openafs-client 2>/dev/null || true
+systemctl status afs 2>/dev/null || true
+lsmod | grep -E '^rxrpc' || true
+```
+
+Validar posible uso de AF_ALG de forma referencial:
+
+```bash
+sudo lsof 2>/dev/null | grep AF_ALG || true
+lsmod | grep -E '^algif_aead' || true
+```
+
+## 6. Backup rapido antes del cambio
+
+Crear respaldo minimo para rollback:
+
+```bash
+TS="$(date +%Y%m%d-%H%M%S)"
+sudo mkdir -p "/root/cve-linux-mitigation-$TS"
+
+sudo cp -a /etc/modprobe.d "/root/cve-linux-mitigation-$TS/"
+sudo cp -a /etc/sysctl.d "/root/cve-linux-mitigation-$TS/"
+
+uname -a | sudo tee "/root/cve-linux-mitigation-$TS/uname.txt" >/dev/null
+cat /etc/os-release | sudo tee "/root/cve-linux-mitigation-$TS/os-release.txt" >/dev/null
+lsmod | sudo tee "/root/cve-linux-mitigation-$TS/lsmod-before.txt" >/dev/null
+ip xfrm state | sudo tee "/root/cve-linux-mitigation-$TS/ip-xfrm-state-before.txt" >/dev/null
+ip xfrm policy | sudo tee "/root/cve-linux-mitigation-$TS/ip-xfrm-policy-before.txt" >/dev/null
+
+echo "/root/cve-linux-mitigation-$TS"
+```
+
+Guardar la ruta generada. Se usara si se requiere rollback.
+
+## 7. Mitigacion Copy Fail
+
+Bloquear `algif_aead`:
+
+```bash
+sudo tee /etc/modprobe.d/copyfail-mitigation.conf >/dev/null <<'EOF_COPYFAIL'
+install algif_aead /bin/false
+blacklist algif_aead
+EOF_COPYFAIL
+
+sudo rmmod algif_aead 2>/dev/null || true
+```
+
+Validar sin forzar carga real del modulo:
+
+```bash
+lsmod | grep -E '^algif_aead' && echo "WARNING: algif_aead sigue cargado" || echo "OK: algif_aead no esta cargado"
+
+sudo modprobe -n -v algif_aead 2>&1
+```
+
+Resultado esperado de `modprobe -n -v algif_aead`:
+
+```text
+install /bin/false
+```
+
+## 8. Mitigacion Dirty Frag estandar
+
+Usar en servidores donde no se requiere IPsec ESP ni RxRPC/AFS.
+
+```bash
+sudo tee /etc/modprobe.d/dirtyfrag-mitigation.conf >/dev/null <<'EOF_DIRTYFRAG'
+install esp4 /bin/false
+install esp6 /bin/false
+install rxrpc /bin/false
+blacklist esp4
+blacklist esp6
+blacklist rxrpc
+EOF_DIRTYFRAG
+
+sudo rmmod esp4 esp6 rxrpc 2>/dev/null || true
+```
+
+Validar sin forzar carga real:
+
+```bash
+lsmod | egrep '^(esp4|esp6|rxrpc)' && echo "WARNING: algun modulo sensible sigue cargado" || echo "OK: esp4/esp6/rxrpc no estan cargados"
+
+for m in esp4 esp6 rxrpc; do
+  echo "==== $m ===="
+  sudo modprobe -n -v "$m" 2>&1
+done
+```
+
+Resultado esperado:
+
+```text
+install /bin/false
+```
+
+## 9. Mitigacion Dirty Frag conservadora
+
+Usar solo si el sistema no usa IPsec, XFRM, strongSwan, Libreswan ni IPComp. Esta variante tambien bloquea `ipcomp4` e `ipcomp6`.
+
+```bash
+sudo tee /etc/modprobe.d/dirtyfrag-mitigation.conf >/dev/null <<'EOF_DIRTYFRAG_STRICT'
+install esp4 /bin/false
+install esp6 /bin/false
+install ipcomp4 /bin/false
+install ipcomp6 /bin/false
+install rxrpc /bin/false
+blacklist esp4
+blacklist esp6
+blacklist ipcomp4
+blacklist ipcomp6
+blacklist rxrpc
+EOF_DIRTYFRAG_STRICT
+
+sudo rmmod esp4 esp6 ipcomp4 ipcomp6 rxrpc 2>/dev/null || true
+```
+
+Validar:
+
+```bash
+lsmod | egrep '^(esp4|esp6|ipcomp4|ipcomp6|rxrpc)' && echo "WARNING: algun modulo sensible sigue cargado" || echo "OK: modulos Dirty Frag no estan cargados"
+
+for m in esp4 esp6 ipcomp4 ipcomp6 rxrpc; do
+  echo "==== $m ===="
+  sudo modprobe -n -v "$m" 2>&1
+done
+```
+
+## 10. Si un modulo no se descarga con rmmod
+
+Si `rmmod` falla porque el modulo esta en uso, el archivo de bloqueo igualmente evita nuevas cargas futuras, pero el modulo puede seguir expuesto hasta liberar la dependencia o reiniciar.
+
+Validar dependencias:
+
+```bash
+lsmod | egrep '^(algif_aead|esp4|esp6|ipcomp4|ipcomp6|rxrpc)'
+
+for m in algif_aead esp4 esp6 ipcomp4 ipcomp6 rxrpc; do
+  echo "==== holders for $m ===="
+  ls "/sys/module/$m/holders" 2>/dev/null || true
+done
+```
+
+No detener servicios criticos a ciegas. Si el modulo esta en uso por IPsec, VPN, AFS o networking productivo, aplicar rollback parcial o ejecutar cambio en ventana controlada.
+
+## 11. Persistencia en initramfs
+
+Ejecutar segun herramienta disponible:
+
+```bash
+if command -v update-initramfs >/dev/null 2>&1; then
+  sudo update-initramfs -u -k all
+elif command -v dracut >/dev/null 2>&1; then
+  sudo dracut -f --regenerate-all
+elif command -v mkinitrd >/dev/null 2>&1; then
+  sudo mkinitrd
+else
+  echo "No se encontro herramienta conocida para regenerar initramfs. Validar segun distro."
+fi
+```
+
+Notas:
+
+- Ubuntu, Debian y Proxmox VE normalmente usan `update-initramfs`.
+- RHEL, Oracle Linux, Rocky Linux, AlmaLinux y CentOS Stream normalmente usan `dracut`.
+- Oracle Linux con UEK tambien usa `dracut`.
+
+## 12. Endurecimiento adicional de namespaces
+
+Aplicar solo si el entorno lo permite. Puede afectar rootless containers, Podman rootless, Docker rootless, Flatpak, Snap, navegadores sandboxed, herramientas de build y runners CI/CD.
+
+### Debian, Ubuntu, Proxmox VE y derivados Debian-based
+
+```bash
+sudo tee /etc/sysctl.d/99-lpe-userns-hardening.conf >/dev/null <<'EOF_SYSCTL_DEB'
+kernel.unprivileged_userns_clone = 0
+user.max_user_namespaces = 0
+EOF_SYSCTL_DEB
+
+sudo sysctl --system
+```
+
+### RHEL, Oracle Linux, Rocky Linux, AlmaLinux y CentOS Stream
+
+```bash
+sudo tee /etc/sysctl.d/99-lpe-userns-hardening.conf >/dev/null <<'EOF_SYSCTL_RHEL'
+user.max_user_namespaces = 0
+EOF_SYSCTL_RHEL
+
+sudo sysctl --system
+```
+
+Validar:
+
+```bash
+sysctl kernel.unprivileged_userns_clone 2>/dev/null || true
+sysctl user.max_user_namespaces 2>/dev/null || true
+```
+
+## 13. Validacion final segura
+
+```bash
+echo "Kernel actual:"
+uname -a
+
+echo
+echo "Sistema operativo:"
+cat /etc/os-release
+
+echo
+echo "Archivos de mitigacion:"
+ls -l /etc/modprobe.d/*copyfail* /etc/modprobe.d/*dirtyfrag* 2>/dev/null || true
+ls -l /etc/sysctl.d/*lpe* /etc/sysctl.d/*userns* 2>/dev/null || true
+
+echo
+echo "Modulos sensibles cargados:"
+lsmod | egrep '^(algif_aead|esp4|esp6|ipcomp4|ipcomp6|rxrpc)' || echo "OK: no hay modulos sensibles cargados"
+
+echo
+echo "Prueba dry-run de bloqueo:"
+for m in algif_aead esp4 esp6 ipcomp4 ipcomp6 rxrpc; do
+  echo "==== $m ===="
+  sudo modprobe -n -v "$m" 2>&1 || true
+done
+
+echo
+echo "Sysctl relevantes:"
+sysctl kernel.unprivileged_userns_clone 2>/dev/null || true
+sysctl user.max_user_namespaces 2>/dev/null || true
+```
+
+Interpretacion:
+
+- Si `lsmod` no muestra los modulos sensibles, la mitigacion esta activa en runtime para esos modulos.
+- Si `modprobe -n -v` muestra `install /bin/false`, la mitigacion persistente esta activa para nuevas cargas.
+- Si el modulo aparece como cargado y no puede descargarse, la mitigacion no esta completa hasta liberar el modulo o reiniciar.
+- Si el modulo esta compilado dentro del kernel, el bloqueo por `modprobe.d` no es suficiente.
+
+## 14. Rollback de emergencia
+
+Usar si la mitigacion rompe IPsec, VPN, AFS, workloads productivos, rootless containers o alguna dependencia critica.
+
+### 14.1 Rollback rapido de Dirty Frag
+
+```bash
+sudo rm -f /etc/modprobe.d/dirtyfrag-mitigation.conf
+
+if command -v update-initramfs >/dev/null 2>&1; then
+  sudo update-initramfs -u -k all
+elif command -v dracut >/dev/null 2>&1; then
+  sudo dracut -f --regenerate-all
+fi
+```
+
+Recargar modulos necesarios si aplica:
+
+```bash
+sudo modprobe esp4 2>/dev/null || true
+sudo modprobe esp6 2>/dev/null || true
+sudo modprobe ipcomp4 2>/dev/null || true
+sudo modprobe ipcomp6 2>/dev/null || true
+sudo modprobe rxrpc 2>/dev/null || true
+```
+
+Reiniciar servicios afectados si aplica:
+
+```bash
+sudo systemctl restart strongswan 2>/dev/null || true
+sudo systemctl restart strongswan-starter 2>/dev/null || true
+sudo systemctl restart ipsec 2>/dev/null || true
+sudo systemctl restart libreswan 2>/dev/null || true
+sudo systemctl restart openafs-client 2>/dev/null || true
+sudo systemctl restart afs 2>/dev/null || true
+```
+
+Validar IPsec/XFRM si aplica:
+
+```bash
+ip xfrm state
+ip xfrm policy
+systemctl status strongswan 2>/dev/null || true
+systemctl status ipsec 2>/dev/null || true
+systemctl status libreswan 2>/dev/null || true
+```
+
+### 14.2 Rollback rapido de Copy Fail
+
+```bash
+sudo rm -f /etc/modprobe.d/copyfail-mitigation.conf
+
+if command -v update-initramfs >/dev/null 2>&1; then
+  sudo update-initramfs -u -k all
+elif command -v dracut >/dev/null 2>&1; then
+  sudo dracut -f --regenerate-all
+fi
+
+sudo modprobe algif_aead 2>/dev/null || true
+```
+
+### 14.3 Rollback de namespaces
+
+```bash
+sudo rm -f /etc/sysctl.d/99-lpe-userns-hardening.conf
+sudo sysctl --system
+```
+
+Si se requiere restaurar inmediatamente namespaces de usuario sin esperar reboot:
+
+```bash
+sudo sysctl -w user.max_user_namespaces=15000 2>/dev/null || true
+sudo sysctl -w kernel.unprivileged_userns_clone=1 2>/dev/null || true
+```
+
+Nota: el valor `15000` es solo una restauracion operativa generica. Si el sistema tenia un valor especifico, restaurar el valor original desde el backup.
+
+### 14.4 Rollback desde backup completo
+
+Reemplazar `RUTA_BACKUP` por la ruta generada en la seccion 6.
+
+```bash
+RUTA_BACKUP="/root/cve-linux-mitigation-YYYYMMDD-HHMMSS"
+
+sudo rm -rf /etc/modprobe.d /etc/sysctl.d
+sudo cp -a "$RUTA_BACKUP/modprobe.d" /etc/
+sudo cp -a "$RUTA_BACKUP/sysctl.d" /etc/
+
+sudo sysctl --system
+
+if command -v update-initramfs >/dev/null 2>&1; then
+  sudo update-initramfs -u -k all
+elif command -v dracut >/dev/null 2>&1; then
+  sudo dracut -f --regenerate-all
+fi
+```
+
+Reiniciar solo si es necesario para recuperar modulos cargados desde initramfs o servicios kernel-dependent:
+
+```bash
+sudo reboot
+```
+
+## 15. Reversion planificada post-parcheo
+
+Usar despues de instalar kernel corregido, reiniciar con ese kernel y validar que ya no se requiere la mitigacion temporal.
+
+```bash
+sudo rm -f /etc/modprobe.d/copyfail-mitigation.conf
+sudo rm -f /etc/modprobe.d/dirtyfrag-mitigation.conf
+sudo rm -f /etc/sysctl.d/99-lpe-userns-hardening.conf
+sudo sysctl --system
+
+if command -v update-initramfs >/dev/null 2>&1; then
+  sudo update-initramfs -u -k all
+elif command -v dracut >/dev/null 2>&1; then
+  sudo dracut -f --regenerate-all
+fi
+
+sudo reboot
+```
+
+Validar despues del reinicio:
+
+```bash
+uname -a
+lsmod | egrep '^(algif_aead|esp4|esp6|ipcomp4|ipcomp6|rxrpc)' || true
+sysctl kernel.unprivileged_userns_clone 2>/dev/null || true
+sysctl user.max_user_namespaces 2>/dev/null || true
+```
+
+## 16. Checklist rapido
+
+1. Identificar distro y kernel.
+2. Validar si hay IPsec, AFS/RxRPC o AF_ALG en uso.
+3. Hacer backup de `/etc/modprobe.d` y `/etc/sysctl.d`.
+4. Aplicar bloqueo de `algif_aead` para Copy Fail.
+5. Aplicar bloqueo de `esp4`, `esp6`, `rxrpc` para Dirty Frag si no rompe IPsec/AFS.
+6. Opcionalmente bloquear `ipcomp4`, `ipcomp6` si no se usa IPsec/IPComp.
+7. Aplicar hardening de namespaces si el entorno lo permite.
+8. Regenerar initramfs.
+9. Validar con `lsmod` y `modprobe -n -v`, no con carga real de modulos.
+10. Documentar excepciones y planificar parcheo definitivo.
+11. Tener listo rollback de emergencia.
+
+## 17. Que no incluye esta guia
+
+Esta guia no incluye PoC, pruebas de explotacion, ejecucion de exploits, bypasses, ni instrucciones ofensivas. Tampoco reemplaza el analisis de compatibilidad de aplicaciones criticas, VPNs, plataformas de contenedores o productos de seguridad instalados en cada host.
+
+## 18. Referencias oficiales de fabricantes
+
+Las referencias oficiales de fabricantes a consultar son: Ubuntu Security Team para CVE-2026-31431/Copy Fail, Debian Security Tracker para los CVE asociados, Red Hat RHSB-2026-003 para Dirty Frag y sus notas de mitigacion mediante blacklist de `esp4`, `esp6` y `rxrpc`, Red Hat CVE pages para seguimiento por producto, y Oracle Linux errata ELSA para actualizaciones de kernel, especialmente diferenciando RHCK y UEK. En ambientes productivos se debe priorizar siempre la documentacion oficial del fabricante, la version exacta del sistema operativo, el kernel stream instalado y el contrato de soporte aplicable.
+
+URLs oficiales:
+
+- Ubuntu Copy Fail: https://ubuntu.com/blog/copy-fail-vulnerability-fixes-available
+- Ubuntu CVE-2026-31431: https://ubuntu.com/security/CVE-2026-31431
+- Debian CVE-2026-31431: https://security-tracker.debian.org/tracker/CVE-2026-31431
+- Debian CVE-2026-43284: https://security-tracker.debian.org/tracker/CVE-2026-43284
+- Red Hat Dirty Frag RHSB-2026-003: https://access.redhat.com/security/vulnerabilities/RHSB-2026-003
+- Red Hat CVE-2026-43284: https://access.redhat.com/security/cve/CVE-2026-43284
+- Red Hat CVE-2026-31431: https://access.redhat.com/security/cve/CVE-2026-31431
+- Oracle Linux CVE-2026-31431: https://linux.oracle.com/cve/CVE-2026-31431.html
+- Oracle Linux ELSA-2026-50253: https://linux.oracle.com/errata/ELSA-2026-50253.html
